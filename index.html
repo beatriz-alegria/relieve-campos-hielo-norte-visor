@@ -1,0 +1,336 @@
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Visor interactivo — Relieve de Campos de Hielo Norte</title>
+<link href="./vendor/maplibre-gl.css" rel="stylesheet" />
+<script src="./vendor/maplibre-gl.js"></script>
+<script src="./config.js"></script>
+<style>
+  :root { --bg:#12151c; --panel:#1b2029; --fg:#e6e9ef; --muted:#9aa4b2; --accent:#4f9cf9; }
+  * { box-sizing:border-box; } html,body { margin:0; height:100%; font-family:system-ui,sans-serif; }
+  #app { display:flex; height:100vh; color:var(--fg); }
+  #panel { width:300px; flex:0 0 300px; background:var(--panel); overflow-y:auto; padding:14px 16px; }
+  #panel h1 { font-size:15px; margin:0 0 4px; line-height:1.3; }
+  #panel .sub { font-size:11px; color:var(--muted); margin:0 0 10px; line-height:1.4; }
+  #panel h2 { font-size:12px; text-transform:uppercase; letter-spacing:.5px; color:var(--muted);
+              margin:18px 0 8px; }
+  .row { display:flex; align-items:center; gap:8px; margin:6px 0; }
+  .row label { flex:1; font-size:13px; }
+  input[type=range] { width:80px; accent-color:var(--accent); }
+  select, button { background:#252b36; color:var(--fg); border:1px solid #333b48; border-radius:6px;
+                   padding:6px 8px; font-size:13px; width:100%; }
+  button.toggle-on { background:var(--accent); border-color:var(--accent); color:#08131f; }
+  #legend .cat { display:flex; align-items:center; gap:8px; font-size:12px; margin:4px 0; }
+  #legend .sw { width:14px; height:14px; border-radius:3px; border:1px solid rgba(255,255,255,.3); }
+  #maps { position:relative; flex:1; }
+  .map { position:absolute; inset:0; }
+  #swipe-handle { position:absolute; top:0; bottom:0; width:3px; background:var(--accent);
+                  cursor:ew-resize; z-index:5; display:none; }
+  #swipe-handle::after { content:"⇔"; position:absolute; top:50%; left:50%; transform:translate(-50%,-50%);
+                  background:var(--accent); color:#08131f; border-radius:50%; width:28px; height:28px;
+                  display:flex; align-items:center; justify-content:center; font-size:14px; }
+  .reorder { display:flex; flex-direction:column; margin-left:4px; }
+  .reorder button { width:20px; height:13px; padding:0; line-height:11px; font-size:9px;
+                    background:#252b36; border:1px solid #333b48; color:var(--muted); cursor:pointer; }
+  .reorder button:hover:not(:disabled) { color:var(--fg); border-color:var(--accent); }
+  .reorder button:disabled { opacity:.35; cursor:default; }
+  .pin { display:flex; flex-direction:column; align-items:center; pointer-events:none; }
+  .pin-dot { width:11px; height:11px; border-radius:50% 50% 50% 0; background:var(--pin,#ff3355);
+             border:2px solid #fff; transform:rotate(45deg); box-shadow:0 1px 3px rgba(0,0,0,.5); }
+  .pin-lbl { margin-top:3px; font-size:10px; color:#fff; background:rgba(0,0,0,.72);
+             padding:1px 5px; border-radius:3px; white-space:nowrap; }
+  .maplibregl-popup-content { color:#111; font-size:13px; max-width:280px; }
+  #creditos { font-size:11px; color:var(--muted); line-height:1.5; margin-top:18px;
+              border-top:1px solid #2a3140; padding-top:10px; }
+</style>
+
+<div id="app">
+  <div id="panel">
+    <h1 id="titulo"></h1>
+    <p class="sub" id="subtitulo"></p>
+
+    <h2>Capas</h2>
+    <div id="layer-list"></div>
+
+    <h2>Comparar</h2>
+    <button id="swipe-btn">Activar cortina swipe</button>
+
+    <h2>Pines por valor</h2>
+    <div id="pin-list"></div>
+
+    <h2>Mapa base</h2>
+    <select id="basemap-select"></select>
+
+    <h2>Leyenda</h2>
+    <div id="legend"></div>
+
+    <div id="creditos"></div>
+  </div>
+
+  <div id="maps">
+    <div id="map" class="map"></div>
+    <!-- capa superior para el modo swipe -->
+    <div id="map-top" class="map" style="display:none"></div>
+    <div id="swipe-handle"></div>
+  </div>
+</div>
+
+<script>
+const CFG = window.VISOR_CONFIG;
+document.getElementById("titulo").textContent = CFG.titulo || "Visor";
+document.getElementById("subtitulo").textContent = CFG.subtitulo || "";
+document.getElementById("creditos").innerHTML = CFG.creditos || "";
+
+// --- helpers -------------------------------------------------------------
+const opacityProp = t => ({ raster:"raster-opacity", fill:"fill-opacity",
+                            line:"line-opacity", circle:"circle-opacity" }[t] || "raster-opacity");
+
+function fillColorExpr(v) {                       // categoría -> color, misma fuente que la leyenda
+  const e = ["match", ["get", v.field]];
+  v.categories.forEach(c => e.push(c.value, c.color));
+  e.push("#cccccc");                              // color por defecto
+  return e;
+}
+
+function baseStyle(basemapKey) {                  // estilo mínimo con TODOS los basemaps como capas
+  const sources = {}, layers = [];
+  const bg = (CFG.basemaps[basemapKey] && CFG.basemaps[basemapKey].background) || "#0b0e14";
+  layers.push({ id: "bg", type: "background", paint: { "background-color": bg } });
+  for (const [k, b] of Object.entries(CFG.basemaps)) {
+    if (!b.tiles) continue;
+    sources["bm-" + k] = { type: "raster", tiles: b.tiles, tileSize: 256, attribution: b.attribution };
+    layers.push({ id: "bm-" + k, type: "raster", source: "bm-" + k,
+                  layout: { visibility: k === basemapKey ? "visible" : "none" } });
+  }
+  return { version: 8, sources, layers };
+}
+
+// añade a un mapa las capas de datos indicadas (o todas si ids===null)
+function addDataLayers(m, ids) {
+  CFG.rasters.forEach(r => {
+    if (ids && !ids.includes(r.id)) return;
+    m.addSource(r.id, { type: "raster", tiles: r.tiles, tileSize: 256,
+                        minzoom: r.minzoom ?? 0, maxzoom: r.maxzoom ?? 22 });
+    m.addLayer({ id: r.id, type: "raster", source: r.id, paint: { "raster-opacity": r.opacity } });
+  });
+  CFG.vectors.forEach(v => {
+    if (ids && !ids.includes(v.id)) return;
+    const src = { type: "geojson", data: v.data };
+    if (v.tolerance != null) src.tolerance = v.tolerance;   // 0 = sin simplificar (redes de líneas)
+    m.addSource(v.id, src);
+    const color = v.categories ? fillColorExpr(v) : (v.color || "#888");   // solo-popup: sin categorías
+    const paint = v.type === "fill"
+        ? { "fill-color": color, "fill-opacity": v.opacity, "fill-outline-color": v.outline || "#222" }
+      : v.type === "line"
+        ? { "line-color": color, "line-opacity": v.opacity, "line-width": v.width || 2 }
+        : { "circle-color": color, "circle-opacity": v.opacity, "circle-radius": v.radius || 5,
+            "circle-stroke-width": 1, "circle-stroke-color": "#222" };
+    m.addLayer({ id: v.id, type: v.type, source: v.id, paint });
+  });
+}
+
+// --- mapa principal ------------------------------------------------------
+let currentBasemap = CFG.basemapDefault;
+const map = new maplibregl.Map({
+  container: "map", style: baseStyle(currentBasemap),
+  bounds: CFG.bounds, fitBoundsOptions: { padding: 20 }
+});
+map.addControl(new maplibregl.NavigationControl(), "top-right");
+map.addControl(new maplibregl.ScaleControl());
+
+map.on("load", () => {
+  addDataLayers(map, null);
+  initLayerOrder();
+  buildLayerList();
+  buildLegend();
+  buildBasemapSelect();
+  buildPinControls();
+  wirePopups(map);
+});
+
+// --- panel: toggle + opacidad + REORDENAR -------------------------------
+// LAYER_ORDER va de arriba (topmost en el mapa) hacia abajo. Se puede reordenar con ▲▼.
+let LAYER_ORDER = [];
+function initLayerOrder() {
+  const toggleable = [...CFG.rasters, ...CFG.vectors.filter(v => !v.popupOnly)];
+  LAYER_ORDER = toggleable.map(l => l.id).reverse();   // config va abajo→arriba; la lista, arriba→abajo
+}
+function layerMeta(id) {
+  const r = CFG.rasters.find(x => x.id === id);
+  return r ? { ...r, type: "raster" } : CFG.vectors.find(x => x.id === id);
+}
+function buildLayerList() {
+  const host = document.getElementById("layer-list"); host.innerHTML = "";
+  LAYER_ORDER.forEach((id, idx) => {
+    const l = layerMeta(id); const row = document.createElement("div"); row.className = "row";
+    row.innerHTML = `<input type="checkbox" checked data-id="${id}">
+      <label>${l.name}</label>
+      <input type="range" min="0" max="1" step="0.05" value="${l.opacity}" data-op="${id}" data-t="${l.type}">
+      <span class="reorder"><button data-up="${id}" ${idx === 0 ? "disabled" : ""}>▲</button>
+      <button data-down="${id}" ${idx === LAYER_ORDER.length - 1 ? "disabled" : ""}>▼</button></span>`;
+    host.appendChild(row);
+  });
+  host.querySelectorAll("input[type=checkbox]").forEach(cb =>
+    cb.onchange = () => map.setLayoutProperty(cb.dataset.id, "visibility", cb.checked ? "visible" : "none"));
+  host.querySelectorAll("input[type=range]").forEach(sl =>
+    sl.oninput = () => map.setPaintProperty(sl.dataset.op, opacityProp(sl.dataset.t), +sl.value));
+  host.querySelectorAll("button[data-up]").forEach(b => b.onclick = () => moveInOrder(b.dataset.up, -1));
+  host.querySelectorAll("button[data-down]").forEach(b => b.onclick = () => moveInOrder(b.dataset.down, +1));
+}
+function moveInOrder(id, dir) {
+  const i = LAYER_ORDER.indexOf(id), j = i + dir;
+  if (j < 0 || j >= LAYER_ORDER.length) return;
+  [LAYER_ORDER[i], LAYER_ORDER[j]] = [LAYER_ORDER[j], LAYER_ORDER[i]];
+  applyOrder(); buildLayerList();
+}
+function applyOrder() {                       // reaplica el orden de dibujo en el mapa
+  for (let k = LAYER_ORDER.length - 1; k >= 0; k--) {    // de abajo→arriba: el primero queda encima
+    const id = LAYER_ORDER[k]; if (map.getLayer(id)) map.moveLayer(id);
+  }
+  CFG.vectors.filter(v => v.popupOnly).forEach(v => { if (map.getLayer(v.id)) map.moveLayer(v.id); }); // clics arriba
+}
+
+// --- pines por valor (marcadores HTML en el centroide, sin depender de glyphs) -----
+const _pins = {};
+function centroid(g) {
+  let xs = 0, ys = 0, n = 0;
+  (function w(c) { if (typeof c[0] === "number") { xs += c[0]; ys += c[1]; n++; } else c.forEach(w); })(g.coordinates);
+  return [xs / n, ys / n];
+}
+function togglePins(v, on) {
+  if (on) {
+    fetch(v.data).then(r => r.json()).then(gj => {
+      const arr = [];
+      gj.features.forEach(f => {
+        if (!f.geometry) return;
+        const el = document.createElement("div"); el.className = "pin";
+        if (v.pinColor) el.style.setProperty("--pin", v.pinColor);
+        const val = f.properties[v.pinField];
+        el.innerHTML = `<span class="pin-dot"></span><span class="pin-lbl">${val == null ? "" : val}</span>`;
+        arr.push(new maplibregl.Marker({ element: el, anchor: "bottom" }).setLngLat(centroid(f.geometry)).addTo(map));
+      });
+      _pins[v.id] = arr;
+    });
+  } else { (_pins[v.id] || []).forEach(m => m.remove()); _pins[v.id] = []; }
+}
+function buildPinControls() {
+  const host = document.getElementById("pin-list"); host.innerHTML = "";
+  const pinnable = CFG.vectors.filter(v => v.pinField);
+  if (!pinnable.length) { host.innerHTML = '<div style="color:var(--muted);font-size:12px">— ninguna capa configurada —</div>'; return; }
+  pinnable.forEach(v => {
+    const row = document.createElement("div"); row.className = "row";
+    row.innerHTML = `<input type="checkbox" data-pin="${v.id}">
+      <label>📍 ${v.name} <span style="color:var(--muted)">(${v.pinLabel || v.pinField})</span></label>`;
+    host.appendChild(row);
+  });
+  host.querySelectorAll("input[data-pin]").forEach(cb =>
+    cb.onchange = () => togglePins(CFG.vectors.find(v => v.id === cb.dataset.pin), cb.checked));
+}
+
+// --- leyenda -------------------------------------------------------------
+// Usa `legend` explícita de la capa (ráster o vector) si existe; si no, cae a `categories`.
+function buildLegend() {
+  const host = document.getElementById("legend"); host.innerHTML = "";
+  const layers = [...CFG.rasters, ...CFG.vectors];
+  layers.forEach(l => {
+    if (l.popupOnly) return;
+    const items = l.legend
+      || (l.categories ? l.categories.map(c => ({ color: c.color, label: c.value })) : null);
+    if (!items || !items.length) return;
+    items.forEach(it => {
+      const el = document.createElement("div"); el.className = "cat";
+      const sw = it.symbol === "line"
+        ? `<span class="sw" style="background:${it.color};height:3px;border-radius:0"></span>`
+        : `<span class="sw" style="background:${it.color}"></span>`;
+      el.innerHTML = `${sw}${it.label}`; host.appendChild(el);
+    });
+  });
+}
+
+// --- selector de basemap -------------------------------------------------
+function buildBasemapSelect() {
+  const sel = document.getElementById("basemap-select");
+  sel.innerHTML = "";
+  for (const [k, b] of Object.entries(CFG.basemaps)) {
+    const o = document.createElement("option"); o.value = k; o.textContent = b.name;
+    if (k === currentBasemap) o.selected = true; sel.appendChild(o);
+  }
+  sel.onchange = () => {
+    currentBasemap = sel.value;
+    for (const k of Object.keys(CFG.basemaps)) {
+      if (!CFG.basemaps[k].tiles) continue;
+      map.setLayoutProperty("bm-" + k, "visibility", k === currentBasemap ? "visible" : "none");
+    }
+    const bg = CFG.basemaps[currentBasemap].background;
+    if (bg) map.setPaintProperty("bg", "background-color", bg);
+  };
+}
+
+// --- popups de atributos -------------------------------------------------
+function wirePopups(m) {
+  CFG.vectors.forEach(v => {
+    if (!v.popupFields) return;
+    m.on("click", v.id, e => {
+      const p = e.features[0].properties;
+      const rows = v.popupFields.map(([f, label]) =>
+        `<tr><td style="color:#666;padding-right:8px;vertical-align:top">${label}</td><td><b>${p[f] ?? "—"}</b></td></tr>`).join("");
+      new maplibregl.Popup({ maxWidth: "300px" }).setLngLat(e.lngLat)
+        .setHTML(`<div style="font-weight:600;margin-bottom:4px">${v.name}</div><table>${rows}</table>`).addTo(m);
+    });
+    m.on("mouseenter", v.id, () => m.getCanvas().style.cursor = "pointer");
+    m.on("mouseleave", v.id, () => m.getCanvas().style.cursor = "");
+  });
+}
+
+// --- comparación swipe (dos mapas sincronizados + clip-path) -------------
+let mapTop = null, swipeOn = false;
+document.getElementById("swipe-btn").onclick = () => (swipeOn ? disableSwipe() : enableSwipe());
+
+function enableSwipe() {
+  if (!CFG.swipe) { alert("Este visor no define comparación swipe."); return; }
+  swipeOn = true;
+  const btn = document.getElementById("swipe-btn");
+  btn.textContent = "Desactivar cortina"; btn.classList.add("toggle-on");
+
+  // el mapa inferior (map) muestra el grupo IZQUIERDO; el superior, el DERECHO.
+  setVisible(map, CFG.swipe.left);
+  const topEl = document.getElementById("map-top"); topEl.style.display = "block";
+  mapTop = new maplibregl.Map({ container: "map-top", style: baseStyle(currentBasemap),
+                                center: map.getCenter(), zoom: map.getZoom(), interactive: true });
+  mapTop.on("load", () => { addDataLayers(mapTop, CFG.swipe.right); setVisible(mapTop, CFG.swipe.right);
+                            wirePopups(mapTop); });
+  sync(map, mapTop); sync(mapTop, map);
+
+  const handle = document.getElementById("swipe-handle"); handle.style.display = "block";
+  const setClip = x => { topEl.style.clipPath = `inset(0 0 0 ${x}px)`; handle.style.left = x + "px"; };
+  setClip(document.getElementById("maps").clientWidth / 2);
+  let drag = false;
+  handle.onpointerdown = () => drag = true;
+  window.onpointerup = () => drag = false;
+  window.onpointermove = ev => { if (!drag) return;
+    const r = document.getElementById("maps").getBoundingClientRect();
+    setClip(Math.max(0, Math.min(ev.clientX - r.left, r.width))); };
+}
+
+function disableSwipe() {
+  swipeOn = false;
+  const btn = document.getElementById("swipe-btn");
+  btn.textContent = "Activar cortina swipe"; btn.classList.remove("toggle-on");
+  if (mapTop) { mapTop.remove(); mapTop = null; }
+  const topEl = document.getElementById("map-top"); topEl.style.display = "none"; topEl.style.clipPath = "";
+  document.getElementById("swipe-handle").style.display = "none";
+  setVisible(map, null);   // vuelve a mostrar todo en el mapa principal
+}
+
+function setVisible(m, ids) {   // ids=null => todas visibles
+  [...CFG.rasters, ...CFG.vectors].forEach(l => {
+    if (!m.getLayer(l.id)) return;
+    m.setLayoutProperty(l.id, "visibility", (!ids || ids.includes(l.id)) ? "visible" : "none");
+  });
+}
+
+function sync(a, b) {           // copia la cámara de a -> b sin bucle
+  a.on("move", () => { if (a.__s) return; b.__s = true;
+    b.jumpTo({ center: a.getCenter(), zoom: a.getZoom(), bearing: a.getBearing(), pitch: a.getPitch() });
+    b.__s = false; });
+}
+</script>
